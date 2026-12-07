@@ -17,3 +17,4 @@ howdy/*.dat
 howdy/*.bz2
 howdy/irlive.py
 howdy/irflash.py
+__pycache__/
