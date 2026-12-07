@@ -1,0 +1,66 @@
+diff --git a/howdy/src/cli/test.py b/howdy/src/cli/test.py
+index b63f3fc..54a427f 100644
+--- a/howdy/src/cli/test.py
++++ b/howdy/src/cli/test.py
+@@ -27,7 +27,7 @@ if not os.path.isfile(paths_factory.shape_predictor_5_face_landmarks_path()):
+ config = configparser.ConfigParser()
+ config.read(paths_factory.config_file_path())
+ 
+-if config.get("video", "recording_plugin", fallback="opencv") != "opencv":
++if config.get("video", "recording_plugin", fallback="opencv") not in ("opencv", "gstreamer"):
+ 	print(_("Howdy has been configured to use a recorder which doesn't support the test command yet, aborting"))
+ 	sys.exit(12)
+ 
+diff --git a/howdy/src/config.ini b/howdy/src/config.ini
+index 93008e2..4f962fc 100644
+--- a/howdy/src/config.ini
++++ b/howdy/src/config.ini
+@@ -68,8 +68,11 @@ frame_height = -1
+ # The lower this setting is, the more dark frames are ignored
+ dark_threshold = 60
+ 
+-# The recorder to use. Can be either opencv (default), ffmpeg or pyv4l2.
++# The recorder to use. Can be either opencv (default), ffmpeg, pyv4l2 or gstreamer.
+ # Switching from the default opencv to ffmpeg can help with grayscale issues.
++# gstreamer treats device_path as a GStreamer pipeline ending in appsink, for IR
++# cameras only reachable through libcamera (Intel IPU6/IPU7), for example:
++# device_path = libcamerasrc camera-name=\_SB_.PC00.I2C3.CAM3 ! videoconvert ! video/x-raw,format=GRAY8 ! appsink drop=true max-buffers=1
+ recording_plugin = opencv
+ 
+ # Video format used by ffmpeg. Options include vfwcap or v4l2.
+diff --git a/howdy/src/recorders/video_capture.py b/howdy/src/recorders/video_capture.py
+index 59265fb..e39ef91 100644
+--- a/howdy/src/recorders/video_capture.py
++++ b/howdy/src/recorders/video_capture.py
+@@ -32,8 +32,9 @@ class VideoCapture:
+ 		else:
+ 			self.config = config
+ 
+-		# Check device path
+-		if not os.path.exists(self.config.get("video", "device_path")):
++		# Check device path (for the gstreamer plugin it is a pipeline, not a path)
++		gstreamer = self.config.get("video", "recording_plugin", fallback="opencv") == "gstreamer"
++		if not gstreamer and not os.path.exists(self.config.get("video", "device_path")):
+ 			if self.config.getboolean("video", "warn_no_device", fallback=True):
+ 				print(_("Howdy could not find a camera device at the path specified in the config file."))
+ 				print(_("It is very likely that the path is not configured correctly, please edit the 'device_path' config value by running:"))
+@@ -137,6 +138,19 @@ class VideoCapture:
+ 				self.config.get("video", "device_format", fallback="v4l2")
+ 			)
+ 
++		elif recording_plugin == "gstreamer":
++			# device_path is a GStreamer pipeline ending in appsink, for cameras
++			# only reachable through libcamera (Intel IPU6/IPU7 laptops), e.g.
++			# libcamerasrc camera-name=... ! videoconvert ! video/x-raw,format=GRAY8 ! appsink drop=true max-buffers=1
++			self.internal = cv2.VideoCapture(
++				self.config.get("video", "device_path"),
++				cv2.CAP_GSTREAMER
++			)
++			if not self.internal.isOpened():
++				print(_("Failed to open the GStreamer pipeline in the 'device_path' config option, aborting"))
++				sys.exit(14)
++			return
++
+ 		else:
+ 			# Start video capture on the IR camera through OpenCV
+ 			self.internal = cv2.VideoCapture(

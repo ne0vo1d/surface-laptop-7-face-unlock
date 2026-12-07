@@ -1,0 +1,26 @@
+--- a/LockView.qml
++++ b/LockView.qml
+@@ -223,7 +223,9 @@
+         onAccepted: {
+           var submitted = root.passwordText
+           root.passwordTextEdited("")
+-          if (submitted.length > 0) root.submitPassword(submitted)
++          // Empty field: Enter starts a Howdy face check (pam_howdy runs before
++          // pam_unix in omarchy-lock-password, so any non-empty text triggers it)
++          root.submitPassword(submitted.length > 0 ? submitted : " ")
+         }
+ 
+         Keys.onPressed: function(event) {
+@@ -232,6 +234,12 @@
+             event.accepted = true
+             return
+           }
++          // Space on an empty field: Howdy face unlock (a space later in a password types normally)
++          if (event.key === Qt.Key_Space && root.passwordText.length === 0 && !event.isAutoRepeat) {
++            root.submitPassword(" ")
++            event.accepted = true
++            return
++          }
+           if (event.key === Qt.Key_Escape || (event.modifiers & Qt.ControlModifier && event.key === Qt.Key_U)) {
+             root.passwordTextEdited("")
+             event.accepted = true

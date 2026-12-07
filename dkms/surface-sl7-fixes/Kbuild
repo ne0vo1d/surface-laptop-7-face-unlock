@@ -1,0 +1,1 @@
+obj-m += drivers/platform/surface/ drivers/media/i2c/ drivers/media/pci/intel/ sound/soc/sdw_utils/ drivers/staging/media/ipu7/

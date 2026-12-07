@@ -1,0 +1,19 @@
+# kernel build output
+*.o
+*.ko
+*.ko.zst
+*.mod
+*.mod.c
+.*.cmd
+modules.order
+Module.symvers
+.tmp*
+# makepkg output
+howdy/src/
+howdy/pkg/
+howdy/howdy/
+howdy/*.pkg.tar.zst
+howdy/*.dat
+howdy/*.bz2
+howdy/irlive.py
+howdy/irflash.py

@@ -1,0 +1,209 @@
+--- a/drivers/media/i2c/vd55g0.c
++++ b/drivers/media/i2c/vd55g0.c
+@@ -91,6 +91,8 @@
+ #define VD55G0_REG_APPLIED_ANALOG_GAIN			VD55G0_REG_8BIT(0x0066)
+ #define VD55G0_REG_APPLIED_DIGITAL_GAIN			VD55G0_REG_16BIT(0x0068)
+ #define VD55G0_REG_AE_COLDSTART_COARSE_EXPOSURE		VD55G0_REG_16BIT(0x042e)
++/* Auto exposure ceiling, from linux-surface/kernel PR #169 (vd55g0 reg map) */
++#define VD55G0_REG_EXPOSURE_MAX_COARSE			VD55G0_REG_16BIT(0x096c)
+ #define VD55G0_REG_AE_COLDSTART_ANALOG_GAIN		VD55G0_REG_8BIT(0x0430)
+ #define VD55G0_REG_AE_COLDSTART_DIGITAL_GAIN		VD55G0_REG_16BIT(0x0432)
+ #define VD55G0_REG_EXP_MODE				VD55G0_REG_8BIT(0x044c)
+@@ -148,6 +150,14 @@
+ 
+ #include "vd55g0_patches.h"
+ 
++static int ir_led_gpio = 1;	/* SL7 Intel / SP9: IR flood emitter on sensor GPIO 1 */
++module_param(ir_led_gpio, int, 0644);
++MODULE_PARM_DESC(ir_led_gpio, "ACPI only: sensor GPIO (0-3) driving the IR flood emitter, -1 = none, default 1 (re-read at each stream start)");
++
++static bool ir_flash_default = true;
++module_param(ir_flash_default, bool, 0644);
++MODULE_PARM_DESC(ir_flash_default, "ACPI only: strobe the IR emitter when streaming, default Y (re-read at each stream start)");
++
+ static const char * const vd55g0_test_pattern_menu[] = {
+ 	"Disabled",
+ 	"Solid",
+@@ -168,11 +178,12 @@
+ /*
+  * DT equivalents: "VCORE", "VDDIO", "VANA"
+  * INT3472 on Surface Pro 11 registers: GPIO type 0x0B → "avdd",
+- * type 0x10 → "pwr2". Only 2 supplies provided via INT3472.
++ * type 0x10 → "dovdd" (INT3472_GPIO_TYPE_DOVDD in mainline; the SP11
++ * out-of-tree INT3472 patch called it "pwr2"). Only 2 supplies via INT3472.
+  */
+ static const char * const vd55g0_supply_name[] = {
+ 	"avdd",
+-	"pwr2",
++	"dovdd",
+ };
+ 
+ static const s64 link_freq[] = {
+@@ -743,13 +754,40 @@
+ 	return 0;
+ }
+ 
++/*
++ * Strobing the IR illuminator for longer than about half the frame trips its
++ * overcurrent protection and it stays dark (cf. linux-surface/kernel PR #169),
++ * so whenever the strobe is on, exposure is limited to half a frame.
++ */
++static u16 vd55g0_expo_max(struct vd55g0_dev *sensor)
++{
++	u16 expo_max = sensor->frame_length - VD55G0_EXPO_MAX_TERM;
++
++	if (sensor->flash_en && sensor->gpios.leds[0] != ~0)
++		expo_max /= 2;
++	return expo_max;
++}
++
++/* Apply the ceiling to the on-sensor AE and clamp the manual exposure */
++static int vd55g0_apply_expo_cap(struct vd55g0_dev *sensor)
++{
++	u16 expo_max = vd55g0_expo_max(sensor);
++	int ret = 0;
++
++	vd55g0_write_reg(sensor, VD55G0_REG_EXPOSURE_MAX_COARSE, expo_max, &ret);
++	vd55g0_write_reg(sensor, VD55G0_REG_MANUAL_COARSE_EXPOSURE,
++			 min_t(u16, sensor->manual_expo, expo_max), &ret);
++	return ret;
++}
++
+ static int vd55g0_update_exposure(struct vd55g0_dev *sensor, int expo_ms)
+ {
+ 	sensor->manual_expo = expo_ms;
+ 	if (sensor->streaming)
+ 		return vd55g0_write_reg(sensor,
+ 					VD55G0_REG_MANUAL_COARSE_EXPOSURE,
+-					sensor->manual_expo, NULL);
++					min_t(u16, sensor->manual_expo,
++					      vd55g0_expo_max(sensor)), NULL);
+ 
+ 	return 0;
+ }
+@@ -785,11 +823,26 @@
+ 
+ static int vd55g0_update_flash(struct vd55g0_dev *sensor, int flash_en)
+ {
+-	sensor->flash_en = flash_en;
+-	if (sensor->streaming)
+-		return vd55g0_apply_flash(sensor);
++	int ret;
+ 
+-	return 0;
++	if (!sensor->streaming) {
++		sensor->flash_en = flash_en;
++		return 0;
++	}
++	/* Turning on: cap exposure before the strobe starts */
++	if (flash_en) {
++		sensor->flash_en = true;
++		ret = vd55g0_apply_expo_cap(sensor);
++		if (ret)
++			return ret;
++		return vd55g0_apply_flash(sensor);
++	}
++	/* Turning off: stop the strobe, then lift the cap */
++	sensor->flash_en = false;
++	ret = vd55g0_apply_flash(sensor);
++	if (ret)
++		return ret;
++	return vd55g0_apply_expo_cap(sensor);
+ }
+ 
+ static void vd55g0_apply_reset(struct vd55g0_dev *sensor)
+@@ -985,6 +1038,16 @@
+ 	/* pm_runtime_get_sync() can return 1 as a valid return code */
+ 	ret = 0;
+ 
++	/* ACPI: no DT "st,leds"; take the IR emitter GPIO from the module params */
++	if (!client->dev.of_node) {
++		int g = READ_ONCE(ir_led_gpio);
++
++		sensor->gpios.leds[0] = (g >= 0 && g < VD55G0_NB_GPIOS) ? g : ~0;
++		sensor->flash_en = READ_ONCE(ir_flash_default);
++		dev_dbg(&client->dev, "stream on: IR emitter gpio %d, flash %d\n",
++			g, sensor->flash_en);
++	}
++
+ 	ret = vd55g0_set_gpios(sensor);
+ 	if (ret)
+ 		goto err_rpm_put;
+@@ -1004,6 +1067,13 @@
+ 	if (ret)
+ 		goto err_rpm_put;
+ 
++	ret = vd55g0_apply_expo_cap(sensor);
++	if (ret)
++		goto err_rpm_put;
++	dev_dbg(&client->dev, "exposure max %u lines (frame %u, strobe %d)\n",
++		vd55g0_expo_max(sensor), sensor->frame_length,
++		sensor->flash_en && sensor->gpios.leds[0] != ~0);
++
+ 	ret = vd55g0_write_reg(sensor, VD55G0_REG_SW_STBY,
+ 			       VD55G0_SW_STBY_START_STREAM, NULL);
+ 	if (ret)
+@@ -1035,6 +1105,9 @@
+ 	sensor->cold_start.digital_gain = ret < 0 ? 0 : ret;
+ 	ret = vd55g0_read_reg(sensor, VD55G0_REG_APPLIED_ANALOG_GAIN);
+ 	sensor->cold_start.analog_gain = ret < 0 ? 0 : ret;
++	dev_dbg(sensor->sd.dev, "stream off: applied exposure %u lines, again %u, dgain %u\n",
++		sensor->cold_start.expo, sensor->cold_start.analog_gain,
++		sensor->cold_start.digital_gain);
+ }
+ 
+ static int vd55g0_stream_disable(struct vd55g0_dev *sensor)
+@@ -1985,6 +2058,18 @@
+ 
+ 	sensor->current_mode = &vd55g0_mode_data[VD55G0_DEFAULT_MODE];
+ 
++	/*
++	 * Request reset before the endpoint lookup: the ACPI fallback below
++	 * jumps past the endpoint parsing, and without this the INT3472
++	 * provided reset line was never released (sensor NAKs on I2C).
++	 */
++	sensor->reset_gpio = devm_gpiod_get_optional(dev, "reset",
++						     GPIOD_OUT_HIGH);
++	if (IS_ERR(sensor->reset_gpio))
++		return dev_err_probe(dev, PTR_ERR(sensor->reset_gpio),
++				     "failed to get reset gpio\n");
++	dev_info(dev, "reset gpio %s\n", sensor->reset_gpio ? "found" : "not provided");
++
+ 	handle = fwnode_graph_get_next_endpoint(dev_fwnode(dev), NULL);
+ 	if (!handle && ACPI_COMPANION(dev)) {
+ 		/*
+@@ -2002,8 +2087,6 @@
+ 		return -EINVAL;
+ 	}
+ 
+-	sensor->reset_gpio = devm_gpiod_get_optional(dev, "reset",
+-						     GPIOD_OUT_HIGH);
+ 
+ 	/* DT GPIO properties only available with device tree */
+ 	if (dev->of_node) {
+@@ -2017,6 +2100,17 @@
+ 		memset(sensor->gpios.leds, ~0, sizeof(sensor->gpios.leds));
+ 		memset(sensor->gpios.out_sync, ~0, sizeof(sensor->gpios.out_sync));
+ 		sensor->gpios.in_sync = ~0;
++		/*
++		 * ACPI has no equivalent of the DT "st,leds" property. On Surface
++		 * devices the IR flood emitter is driven by one of the sensor's
++		 * own GPIOs; let the user name it until it is known per model.
++		 */
++		if (ir_led_gpio >= 0 && ir_led_gpio < VD55G0_NB_GPIOS) {
++			sensor->gpios.leds[0] = ir_led_gpio;
++			sensor->flash_en = ir_flash_default;
++			dev_info(dev, "IR emitter on sensor GPIO %d (flash %s)\n",
++				 ir_led_gpio, ir_flash_default ? "on" : "off");
++		}
+ 	}
+ 
+ 	ret = vd55g0_tx_from_ep(sensor, handle);
+@@ -2032,6 +2126,7 @@
+ 		dev_err(dev, "failed to get xclk\n");
+ 		return PTR_ERR(sensor->xclk);
+ 	}
++	dev_info(dev, "xclk %s\n", sensor->xclk ? "found" : "not provided");
+ 	if (sensor->xclk) {
+ 		sensor->clk_freq = clk_get_rate(sensor->xclk);
+ 		if (sensor->clk_freq < 6 * HZ_PER_MHZ ||
